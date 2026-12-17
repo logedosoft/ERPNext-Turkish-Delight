@@ -925,6 +925,59 @@ def get_incoming_invoices(doc):
 
 	return {'result':strResult, 'ettn': dctEttn, 'response':response.text}
 
+def get_item_wise_tax_map(doc):
+	"""
+	Return item-wise tax details keyed by Sales Invoice Item.name (child row name).
+	All returned monetary values are in doc.currency (transaction currency).
+	"""
+	# 1. Build tax row lookup by tax.name
+	tax_by_name = {tax.name: tax for tax in doc.taxes}
+	
+	# 2. Determine source: prefer in-memory (_item_wise_tax_details) when present,
+	#    otherwise use persisted (item_wise_tax_details)
+	source_details = doc._item_wise_tax_details or doc.item_wise_tax_details or []
+	
+	# 3. Build result map: item_row (child name) -> list of tax details
+	result = {}
+	
+	for detail in source_details:
+		# Get item key: persisted uses item_row (string), in-memory uses detail.item.name
+		item_key = getattr(detail, 'item_row', None) or (detail.item.name if hasattr(detail, 'item') else None)
+		if not item_key:
+			continue
+		
+		# Get tax row: persisted uses tax_row (string), in-memory uses detail.tax.name
+		tax_key = getattr(detail, 'tax_row', None) or (detail.tax.name if hasattr(detail, 'tax') else None)
+		tax_row = tax_by_name.get(tax_key) if tax_key else None
+		
+		# Get account head and charge_type from tax row
+		account_head = tax_row.account_head if tax_row else None
+		charge_type = tax_row.charge_type if tax_row else None
+		
+		# Use ERPNext's existing withholding-account mapping for tax classification
+		is_withholding = bool(tax_row and tax_row.is_tax_withholding_account)
+		tax_type = "OTHER" if is_withholding else "KDV"
+		
+		# Convert monetary amounts from company currency to document currency
+		conversion_rate = flt(doc.conversion_rate or 1.0)
+		amount = flt(detail.amount) / conversion_rate
+		taxable_amount = flt(detail.taxable_amount) / conversion_rate
+		rate = flt(detail.rate)
+		
+		tax_detail = {
+			"rate": rate,
+			"amount": amount,
+			"taxable_amount": taxable_amount,
+			"account_head": account_head,
+			"tax_row": tax_key,
+			"charge_type": charge_type,
+			"tax_type": tax_type,
+		}
+		
+		result.setdefault(item_key, []).append(tax_detail)
+	
+	return result
+
 @frappe.whitelist()
 def send_einvoice(strSalesInvoiceName):
 
@@ -955,6 +1008,9 @@ def send_einvoice(strSalesInvoiceName):
 		else:
 			raise ValueError('Müşteri kartlarında için vergi dairesi alanı (tax_office) bulunamadı. (Customize Form ile Customer için tax_office alanı eklenmeli).')
 
+		# Build item-wise tax map from v16 structure
+		item_tax_map = get_item_wise_tax_map(docSI)
+
 		#Satirlari olusturalim
 		docSI.contentLines = ""
 		flTotalLineDiscountAmount = 0 #Satirlardan gelen toplam iskonto tutari
@@ -962,9 +1018,31 @@ def send_einvoice(strSalesInvoiceName):
 			docItem = frappe.get_doc("Item", docSILine.item_code)
 
 			#Satir KDV orani, KDV Tutari, KDV Matrahi, Iskonto uygulanan rakami bulalim.
-			docSILine.TaxPercent = frappe.get_doc("Account", docSI.taxes[0].account_head).tax_rate #docSI.taxes[0].rate #Satir KDV Orani.#TODO:satira bagli item-tax-template altinda ki oranlardan almali.Suan fatura genelinde ki ilk satirdan aliyoruz
-			docSILine.TaxableAmount = docSILine.amount
-			docSILine.TaxAmount = round((docSILine.TaxPercent/100) * docSILine.amount, 2)
+			item_tax_details = item_tax_map.get(docSILine.name, [])
+			# Find KDV detail using the existing withholding-account mapping
+			kdv_detail = None
+			for detail in item_tax_details:
+				if detail.get("tax_type") == "KDV":
+					kdv_detail = detail
+					break
+			
+			if kdv_detail:
+				docSILine.TaxPercent = kdv_detail.get("rate", 0)
+				docSILine.TaxableAmount = kdv_detail.get("taxable_amount", 0)
+				docSILine.TaxAmount = kdv_detail.get("amount", 0)
+			else:
+				# Missing details are valid for an item without an assigned tax template.
+				strItemTaxRate = getattr(docSILine, "item_tax_rate", "") or ""
+				if strItemTaxRate and strItemTaxRate not in ("{}", "[]"):
+					frappe.throw(
+						f"KDV tax detail missing for item {docSILine.item_code} (row {docSILine.name}) on invoice {docSI.name}. "
+						f"Found {len(item_tax_details)} tax detail(s) but none classified as KDV."
+					)
+				# No calculated taxes means this line is legitimately exempt.
+				docSILine.TaxPercent = 0
+				docSILine.TaxableAmount = docSILine.amount
+				docSILine.TaxAmount = 0
+			
 			docSILine.AllowanceBaseAmount = docSILine.rate * docSILine.qty#Iskonto uygulanan rakam #docSILine.AllowanceBaseAmount = docSILine.price_list_rate * docSILine.qty#Iskonto uygulanan rakam			
 
 			flTotalLineDiscountAmount += docSILine.discount_amount * docSILine.qty
@@ -992,7 +1070,15 @@ def send_einvoice(strSalesInvoiceName):
 		docSI.PayableAmount = docSI.grand_total #Toplam odenecek tutar
 
 		docSI.TaxAmount = docSI.total_taxes_and_charges
-		docSI.TaxPercent = frappe.get_doc("Account", docSI.taxes[0].account_head).tax_rate #docSI.taxes[0].rate#TODO:satira bagli item-tax-template altinda ki oranlardan almali.Suan fatura genelinde ki ilk satirdan aliyoruz
+		# The template uses invoice TaxPercent; use the effective rate for mixed KDV lines.
+		lstKdvDetails = [
+			detail for details in item_tax_map.values() for detail in details
+			if detail.get("tax_type") == "KDV"
+		]
+		flKdvTaxableAmount = sum(flt(detail.get("taxable_amount")) for detail in lstKdvDetails)
+		flKdvTaxAmount = sum(flt(detail.get("amount")) for detail in lstKdvDetails)
+		docSI.TaxPercent = (flKdvTaxAmount / flKdvTaxableAmount * 100
+			if flKdvTaxableAmount else 0)
 
 		docSI.posting_date_formatted = formatdate(docSI.posting_date, "yyyy-MM-dd")
 		docSI.posting_time_formatted = get_time(docSI.posting_time).strftime("%H:%M:%S")#format_time(time_string=docSI.posting_time, format_string='HH:mm:ss')#str(dateutil.parser.parse(docSI.posting_time)).strftime("%H-%M-%S")#docSI.posting_time #"03:55:40"# formatdate(docSI.posting_time, "HH:mm")#"HH:mm:ss.SSSSSSSZ")
@@ -2177,94 +2263,51 @@ def generate_invoice_xml(doc, profile_type, settings):
 		receiver_info['country'] = "Türkiye"
 		receiver_info['individual_fields'] = receiver_info.get('individual_fields', "")
 
-		item_tax_map = {}
-		for tax in doc.taxes:
-			if tax.item_wise_tax_detail:
-				try:
-					parsed = json.loads(tax.item_wise_tax_detail)
-					for item_code, tax_data in parsed.items():
-						if isinstance(tax_data, list) and len(tax_data) >= 2:
-							rate = float(tax_data[0] or 0)
-							amount = float(tax_data[1] or 0)
-						elif isinstance(tax_data, dict):
-							rate = float(tax_data.get('rate', 0))
-							amount = float(tax_data.get('amount', 0))
-						else:
-							continue
-						item_tax_map.setdefault(item_code, []).append({
-							"rate": rate,
-							"amount": amount,
-							"tax_name": tax.account_head
-						})
-				except Exception as e:
-					frappe.log_error(message=f"Error parsing tax details: {e}", title="Tax parse error")
-
-		"""# Parse item.item_tax_rate for each line item to prevent duplicate zero-value FaturaVergiDetay blocks
-		for item in doc.items:
-			if item.item_tax_rate:
-				try:
-					parsed_tax_rate = json.loads(item.item_tax_rate)
-					if isinstance(parsed_tax_rate, dict):
-						for tax_account_head, rate in parsed_tax_rate.items():
-							rate = float(rate or 0)
-							tax_amount = (item.net_amount * rate) / 100 if rate > 0 else 0
-							
-							# Check if this tax entry already exists for this item
-							existing = any(
-								te.get("tax_name") == tax_account_head
-								for te in item_tax_map.get(item.item_code, [])
-							)
-							
-							if not existing:
-								item_tax_map.setdefault(item.item_code, []).append({
-									"rate": rate,
-									"amount": tax_amount,
-									"tax_name": tax_account_head
-								})
-				except Exception as e:
-					frappe.log_error(message=f"Error parsing item_tax_rate for {item.item_code}: {e}", title="Item tax rate parse error")
-"""
-		if all(not v for v in item_tax_map.values()) and doc.taxes:
-			default_tax_rate = float(doc.taxes[0].rate or 0)
-			for item in doc.items:
-				tax_amount = (item.amount * default_tax_rate) / 100
-				item_tax_map[item.item_code] = [{
-					"rate": default_tax_rate,
-					"amount": tax_amount,
-					"tax_name": "Varsayılan KDV"
-				}]
-
-		if doc.currency != "TRY" and conversion_rate != 1.0:
-			for item_code in item_tax_map:
-				for tax in item_tax_map[item_code]:
-					tax["amount"] = round_currency(tax["amount"] / conversion_rate)
+		# Build item-wise tax map from v16 structure (handles both in-memory and persisted)
+		item_tax_map = get_item_wise_tax_map(doc)
 
 		net_total = round_currency(float(doc.net_total or 0))
 		grand_total = round_currency(float(doc.grand_total or 0))
 		toplam_iskonto = round_currency(float(doc.discount_amount or 0))
 
-		def get_vergi_detaylari(item_code, matrah_tutar):
+		def get_vergi_detaylari(item_row_name, matrah_tutar, item_tax_rate=""):
 			"""Generate tax detail XML for an invoice line item.
 			
 			Args:
-				item_code: The item code to look up tax information
-				matrah_tutar: The taxable base amount (gross amount before discount = price_list_rate * qty)
+				item_row_name: The Sales Invoice Item child row name (item.name)
+				matrah_tutar: The taxable base amount (from tax detail's taxable_amount)
 			
 			Returns:
-				XML string containing tax details including FaturaVergiDetay for all tax entries.
-				Even items with 100% discount (0 tax amount) must have FaturaVergiDetay section.
+				XML string containing KDV tax details (FaturaVergiDetay).
+			OTHER tax rows remain available for the Release 2 withholding implementation.
 			"""
-			vergi_satirlari = item_tax_map.get(item_code, [])
-
-			# Always include all tax entries, even with 0 amount (required by e-Fatura integration)
-			toplam_vergi = sum(round_currency(v["amount"]) for v in vergi_satirlari)
+			vergi_satirlari = item_tax_map.get(item_row_name, [])
+			
+			# Filter KDV rows; OTHER rows remain in item_tax_map for withholding handling.
+			kdv_satirlari = [
+				v for v in vergi_satirlari
+				if v.get("tax_type") == "KDV"
+			]
+			if (not kdv_satirlari and vergi_satirlari) or (
+				not kdv_satirlari and item_tax_rate and item_tax_rate not in ("{}", "[]")
+			):
+				frappe.throw(
+					f"KDV tax detail missing for item row {item_row_name} on invoice {doc.name}."
+				)
+			
+			# Always include KDV entries, even with 0 amount (required by e-Fatura integration)
+			toplam_vergi = sum(round_currency(v["amount"]) for v in kdv_satirlari)
 
 			detay_xml = f'<ToplamVergiTutar ParaBirimi="{doc.currency}">{toplam_vergi:.2f}</ToplamVergiTutar>'
-			for vergi in vergi_satirlari:
+			for vergi in kdv_satirlari:
 				vergi_tutari = round_currency(vergi["amount"])
+				# Use taxable_amount from tax detail (already in document currency)
+				detail_matrah = round_currency(
+					vergi["taxable_amount"] if vergi.get("taxable_amount") is not None else matrah_tutar
+				)
 				detay_xml += f'''
 		 <FaturaVergiDetay>
-		<MatrahTutar ParaBirimi="{doc.currency}">{matrah_tutar:.2f}</MatrahTutar>
+		<MatrahTutar ParaBirimi="{doc.currency}">{detail_matrah:.2f}</MatrahTutar>
 		<VergiTutar ParaBirimi="{doc.currency}">{vergi_tutari:.2f}</VergiTutar>
 		<VergiOran>{vergi["rate"]:.2f}</VergiOran>
 		<Kategori>
@@ -2281,9 +2324,7 @@ def generate_invoice_xml(doc, profile_type, settings):
 			iskonto_tutari = round_currency(float(item.discount_amount or 0) * item.qty)
 			item_amount = round_currency(float(item.amount or 0))
 			
-			# MatrahTutar: Gross amount before discount (price_list_rate * qty)
-			# This is required by e-Fatura integration - must show the taxable base amount
-			# even for items with 100% discount where tax amount is 0
+			# Keep gross_amount for logging purposes
 			gross_amount = round_currency(flt(item.price_list_rate) * flt(item.qty))
 
 			# LOG SATIRI: Discount ve hesaplama detayları
@@ -2304,8 +2345,9 @@ Discount Amount: {item.discount_amount}
 """
 			)
 
-			# Pass gross_amount for MatrahTutar (taxable base before discount)
-			vergi_xml = get_vergi_detaylari(item.item_code, gross_amount)
+			# Pass item.name (child row name) for tax lookup
+			# Tax details override the gross fallback for calculated and discounted lines.
+			vergi_xml = get_vergi_detaylari(item.name, gross_amount, getattr(item, "item_tax_rate", ""))
 
 			#Create the item line
 			effective_price_list_rate = flt(item.price_list_rate) or flt(item.rate)
