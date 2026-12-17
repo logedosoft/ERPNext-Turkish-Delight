@@ -935,7 +935,11 @@ def get_item_wise_tax_map(doc):
 	
 	# 2. Determine source: prefer in-memory (_item_wise_tax_details) when present,
 	#    otherwise use persisted (item_wise_tax_details)
-	source_details = doc._item_wise_tax_details or doc.item_wise_tax_details or []
+	source_details = (
+		getattr(doc, "_item_wise_tax_details", None)
+		or getattr(doc, "item_wise_tax_details", None)
+		or []
+	)
 	
 	# 3. Build result map: item_row (child name) -> list of tax details
 	result = {}
